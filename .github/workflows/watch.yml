@@ -3,6 +3,8 @@ on:
   schedule:
     - cron: "17 6 * * 1"   # chaque lundi
   workflow_dispatch:
+  push:
+    paths: ["watch/**", "tests/**", ".github/workflows/watch.yml"]
 permissions:
   contents: write
 jobs:
@@ -13,8 +15,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install openpyxl pdfplumber pytest
-      - run: pytest -q
+      - run: pip install openpyxl pytest
+      - run: python -m pytest -q
       - run: python -m watch.fetch
       - name: Publier les changements
         run: |

@@ -2,7 +2,7 @@
 
 [![Veille](https://github.com/Benalgodev/annuaire-pa-watch/actions/workflows/watch.yml/badge.svg)](https://github.com/Benalgodev/annuaire-pa-watch/actions)
 
-Chaque lundi, une GitHub Action récupère la **liste officielle des plateformes agréées** publiée par la DGFiP, la convertit en CSV et inscrit dans [CHANGELOG.md](CHANGELOG.md) ce qui a changé : nouvelles plateformes, retraits, changements de statut.
+Chaque lundi, une GitHub Action récupère les deux **listes officielles** publiées par la DGFiP (plateformes agréées immatriculées, et opérateurs en attente des tests d'interopérabilité), les fusionne en CSV et inscrit dans `CHANGELOG.md` ce qui a changé : nouvelles plateformes, retraits, passage d'une liste à l'autre.
 
 ## Pourquoi
 
@@ -21,8 +21,10 @@ Les commits du robot sont des données. Le code est versionné à part, dans des
 
 ## Données
 
-- `data/plateformes.csv` : dernière version de la liste, normalisée
-- `data/meta.json` : source, date, empreinte SHA-256 du fichier officiel
+- `data/plateformes.csv` : dernière version des deux listes ; la colonne `Liste` indique l'origine
+- `data/meta.json` : date de capture et fichiers sources
 - `CHANGELOG.md` : historique des changements
+
+Les fichiers officiels ne contiennent ni SIREN ni numéro d'immatriculation : une plateforme est suivie par son nom commercial. Un changement de nom apparaît donc comme un retrait et un ajout.
 
 Source : impots.gouv.fr. Les données restent celles de l'administration ; ce dépôt n'en modifie pas le contenu.

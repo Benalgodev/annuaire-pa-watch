@@ -1,17 +1,16 @@
-"""Veille de la liste officielle des plateformes agréées (DGFiP).
+"""Veille des listes officielles des plateformes agréées (DGFiP).
 
-Télécharge la page officielle, repère le fichier de la liste (xlsx, ods, csv ou pdf),
-le normalise en CSV et écrit dans CHANGELOG.md les entrées, sorties et changements
-de statut depuis le dernier passage.
+La page officielle publie deux fichiers XLSX : les plateformes immatriculées, et les
+opérateurs au dossier conforme en attente des tests d'interopérabilité. Le script les
+fusionne dans un CSV et écrit dans CHANGELOG.md les entrées, sorties et changements
+depuis le dernier passage.
 """
 from __future__ import annotations
 
 import csv
 import datetime as dt
-import hashlib
 import io
 import json
-import re
 import sys
 import urllib.request
 from html.parser import HTMLParser
@@ -20,10 +19,16 @@ from urllib.parse import urljoin
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
-SOURCE_PAGE = "https://www.impots.gouv.fr/facturation-electronique-et-plateformes-agreees"
-FALLBACK_PAGES = ["https://www.impots.gouv.fr/node/25455"]
+SOURCE_PAGE = ("https://www.impots.gouv.fr/"
+               "liste-des-plateformes-de-dematerialisation-partenaires-pdp-immatriculees-sous-reserve")
 UA = "annuaire-pa-watch (+https://github.com/Benalgodev/annuaire-pa-watch)"
-EXT = (".xlsx", ".ods", ".csv", ".pdf")
+# fragment du nom de fichier → valeur de la colonne « Liste »
+LISTS = {
+    "attente_rapport_audit": "Immatriculée",
+    "attente_test_interop": "En attente des tests d'interopérabilité",
+}
+NAME = "Nom commercial"
+SUB_HEADERS = {"Voie", "Code postal"}   # sous-colonnes de « Adresse de l'établissement principal »
 
 
 def get(url: str) -> bytes:
@@ -35,134 +40,116 @@ def get(url: str) -> bytes:
 class Links(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.links: list[tuple[str, str]] = []
-        self._href: str | None = None
-        self._text: list[str] = []
+        self.hrefs: list[str] = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self._href = dict(attrs).get("href")
-            self._text = []
-
-    def handle_data(self, data):
-        if self._href:
-            self._text.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._href:
-            self.links.append((self._href, " ".join(self._text).strip()))
-            self._href = None
+        href = dict(attrs).get("href")
+        if tag == "a" and href:
+            self.hrefs.append(href)
 
 
-def find_list_file(page_url: str, html: str) -> str | None:
+def find_list_files(page_url: str, html: str) -> dict[str, str]:
+    """Associe chaque liste attendue à l'URL de son XLSX ; erreur si l'une manque."""
     p = Links()
     p.feed(html)
-    scored = []
-    for href, text in p.links:
-        h = href.lower().split("?")[0]
-        if not h.endswith(EXT):
-            continue
-        blob = f"{h} {text.lower()}"
-        score = sum(k in blob for k in ("plateforme", "agre", "liste", "pa_", "pdp"))
-        score += {".xlsx": 3, ".ods": 3, ".csv": 3, ".pdf": 0}[Path(h).suffix]
-        scored.append((score, urljoin(page_url, href)))
-    return max(scored)[1] if scored else None
+    found = {}
+    for fragment, label in LISTS.items():
+        for href in p.hrefs:
+            path = href.lower().split("?")[0]
+            if path.endswith(".xlsx") and fragment in path:
+                found[label] = urljoin(page_url, href)
+                break
+        else:
+            raise LookupError(f"XLSX « {fragment} » introuvable sur {page_url}")
+    return found
 
 
-def to_rows(name: str, blob: bytes) -> list[dict[str, str]]:
-    suffix = Path(name.split("?")[0]).suffix.lower()
-    if suffix == ".csv":
-        text = blob.decode("utf-8-sig", errors="replace")
-        return [dict(r) for r in csv.DictReader(io.StringIO(text), delimiter=";" if ";" in text[:500] else ",")]
-    if suffix == ".xlsx":
-        from openpyxl import load_workbook
-        ws = load_workbook(io.BytesIO(blob), read_only=True, data_only=True).active
-        rows = [[("" if c is None else str(c).strip()) for c in r] for r in ws.iter_rows(values_only=True)]
-        rows = [r for r in rows if any(r)]
-        head_i = next(i for i, r in enumerate(rows) if sum(bool(c) for c in r) >= 2)
-        head = [h or f"col{i}" for i, h in enumerate(rows[head_i])]
-        return [dict(zip(head, r)) for r in rows[head_i + 1:]]
-    if suffix == ".pdf":
-        import pdfplumber
-        out: list[dict[str, str]] = []
-        head = None
-        with pdfplumber.open(io.BytesIO(blob)) as pdf:
-            for page in pdf.pages:
-                for table in page.extract_tables():
-                    for r in table:
-                        r = [(c or "").replace("\n", " ").strip() for c in r]
-                        if head is None:
-                            head = r
-                        elif r != head and any(r):
-                            out.append(dict(zip(head, r)))
-        return out
-    raise ValueError(f"Format non géré : {suffix}")
+def cell(value) -> str:
+    if isinstance(value, dt.datetime):
+        return value.date().isoformat()
+    if isinstance(value, float) and value.is_integer():   # code postal saisi en nombre
+        value = int(value)
+    return "" if value is None else " ".join(str(value).split())
 
 
-def key_of(row: dict[str, str]) -> str:
-    for k, v in row.items():
-        if re.search(r"siren|immatricul|num", k, re.IGNORECASE) and v:
-            return re.sub(r"\s", "", v)
-    return next((v for v in row.values() if v), "")
+def to_rows(blob: bytes) -> list[dict[str, str]]:
+    """Lit la première feuille ; l'en-tête peut tenir sur deux lignes (adresse regroupée)."""
+    from openpyxl import load_workbook
+    ws = load_workbook(io.BytesIO(blob), data_only=True).active
+    rows = [r for r in ([cell(c) for c in r] for r in ws.iter_rows(values_only=True)) if any(r)]
+    start = next((i for i, r in enumerate(rows) if NAME in r), None)
+    if start is None:
+        raise ValueError(f"colonne « {NAME} » absente : le format du fichier a changé")
+    head, body = rows[start], rows[start + 1:]
+    if body and SUB_HEADERS & set(body[0]):
+        head = [sub or top for top, sub in zip(head, body[0])]
+        body = body[1:]
+    out = [{h: v for h, v in zip(head, r) if h} for r in body]
+    return [r for r in out if r[NAME]]
+
+
+def index(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Clé = nom commercial : les fichiers officiels ne donnent ni SIREN ni numéro."""
+    out: dict[str, dict[str, str]] = {}
+    for row in rows:
+        key, n = row[NAME], 2
+        while key in out:
+            key, n = f"{row[NAME]} ({n})", n + 1
+        out[key] = row
+    return out
 
 
 def diff(old: dict[str, dict], new: dict[str, dict]) -> list[str]:
-    lines = []
-    for k in sorted(new.keys() - old.keys()):
-        lines.append(f"- Ajout : {' | '.join(v for v in new[k].values() if v)}")
-    for k in sorted(old.keys() - new.keys()):
-        lines.append(f"- Retrait : {' | '.join(v for v in old[k].values() if v)}")
+    lines = [f"- Ajout : {k} ({new[k].get('Liste', '')})" for k in sorted(new.keys() - old.keys())]
+    lines += [f"- Retrait : {k} ({old[k].get('Liste', '')})" for k in sorted(old.keys() - new.keys())]
     for k in sorted(old.keys() & new.keys()):
-        changed = [f"{c} : {old[k].get(c, '')} → {new[k][c]}" for c in new[k]
-                   if old[k].get(c, "") != new[k][c]]
+        cols = list(dict.fromkeys([*old[k], *new[k]]))
+        changed = [f"{c} : {old[k].get(c) or '∅'} → {new[k].get(c) or '∅'}" for c in cols
+                   if old[k].get(c, "") != new[k].get(c, "")]
         if changed:
             lines.append(f"- Modification {k} : " + " ; ".join(changed))
     return lines
 
 
 def main() -> int:
-    DATA.mkdir(exist_ok=True)
-    file_url = None
-    for page in [SOURCE_PAGE, *FALLBACK_PAGES]:
-        try:
-            file_url = find_list_file(page, get(page).decode("utf-8", errors="replace"))
-        except Exception as e:  # noqa: BLE001
-            print(f"page indisponible {page}: {e}", file=sys.stderr)
-        if file_url:
-            break
-    if not file_url:
-        print("Fichier de la liste introuvable sur la page officielle", file=sys.stderr)
-        return 1
+    files = find_list_files(SOURCE_PAGE, get(SOURCE_PAGE).decode("utf-8", errors="replace"))
+    rows = []
+    for label, url in files.items():
+        found = to_rows(get(url))
+        print(f"{label} : {len(found)} lignes")
+        rows += [{"Liste": label, **r} for r in found]
+    new = index(rows)
 
-    blob = get(file_url)
-    sha = hashlib.sha256(blob).hexdigest()
-    meta_path = DATA / "meta.json"
-    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-    if meta.get("sha256") == sha:
+    snap = DATA / "plateformes.json"
+    old = json.loads(snap.read_text(encoding="utf-8")) if snap.exists() else {}
+    if len(new) < max(1, len(old) // 2):
+        print(f"{len(new)} plateformes contre {len(old)} : lecture suspecte, rien n'est écrit",
+              file=sys.stderr)
+        return 1
+    if new == old:
         print("Aucun changement")
         return 0
+    counts = ", ".join(f"{sum(r['Liste'] == lb for r in rows)} « {lb} »" for lb in files)
+    changes = diff(old, new) if old else [f"- Première capture : {counts}"]
 
-    rows = to_rows(file_url, blob)
-    new = {key_of(r): r for r in rows if key_of(r)}
-    snap = DATA / "plateformes.json"
-    old = json.loads(snap.read_text()) if snap.exists() else {}
-    changes = diff(old, new) if old else [f"- Première capture : {len(new)} plateformes"]
-
-    snap.write_text(json.dumps(new, ensure_ascii=False, indent=1, sort_keys=True))
-    if rows:
-        with open(DATA / "plateformes.csv", "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), delimiter=";")
-            w.writeheader()
-            w.writerows(rows)
+    DATA.mkdir(exist_ok=True)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    meta_path.write_text(json.dumps({"sha256": sha, "source": file_url, "date": today,
-                                     "count": len(new)}, indent=1))
+    snap.write_text(json.dumps(new, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    with open(DATA / "plateformes.csv", "w", newline="", encoding="utf-8") as f:
+        fields = list(dict.fromkeys(c for r in rows for c in r))
+        w = csv.DictWriter(f, fieldnames=fields, delimiter=";", restval="")
+        w.writeheader()
+        w.writerows(new[k] for k in sorted(new))
+    (DATA / "meta.json").write_text(
+        json.dumps({"date": today, "count": len(new), "sources": files}, ensure_ascii=False,
+                   indent=1), encoding="utf-8")
     cl = ROOT / "CHANGELOG.md"
-    prev = cl.read_text() if cl.exists() else "# Historique de la liste des plateformes agréées\n"
+    title = "# Historique des listes de plateformes agréées\n"
+    prev = cl.read_text(encoding="utf-8") if cl.exists() else title
     head, _, rest = prev.partition("\n")
-    entry = f"\n## {today} — {len(new)} plateformes\n\nSource : {file_url}\n\n" + "\n".join(changes) + "\n"
-    cl.write_text(head + "\n" + entry + rest)
-    print(f"{len(changes)} changement(s)")
+    entry = f"\n## {today} — {len(new)} opérateurs\n\n" + "\n".join(changes) + "\n"
+    cl.write_text(head + "\n" + entry + rest, encoding="utf-8")
+    print(f"{len(changes)} ligne(s) ajoutée(s) au journal")
     return 0
 
 
