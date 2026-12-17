@@ -1,0 +1,8 @@
+{
+ "date": "2026-12-17",
+ "count": 164,
+ "sources": {
+  "Immatriculée": "https://www.impots.gouv.fr/sites/default/files/media/1_metier/2_professionnel/EV/2_gestion/290_facturation_electronique/listes_plateformes_agreees/liste_pa_attente_rapport_audit.xlsx",
+  "En attente des tests d'interopérabilité": "https://www.impots.gouv.fr/sites/default/files/media/1_metier/2_professionnel/EV/2_gestion/290_facturation_electronique/listes_plateformes_agreees/liste_pa_attente_test_interop.xlsx"
+ }
+}
